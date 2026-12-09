@@ -1,18 +1,18 @@
-use core::panic;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     ffi::OsString,
     fmt::Debug,
-    fs::{self, File},
-    io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    process::exit,
+    io::{self, PipeReader, PipeWriter, Read, Write},
+    os::fd::AsRawFd,
+    panic::AssertUnwindSafe,
+    path::PathBuf,
     rc::Rc,
     sync::mpsc::RecvError,
+    time::{Duration, Instant},
 };
 
 use crate::containers::{self, Host, IpAddrType, linux::namespaces::Namespaces};
-use libc::{ino_t, pid_t};
+use libc::ino_t;
 use nix::{
     errno,
     sys::{
@@ -24,7 +24,7 @@ use nix::{
 use nix::{
     fcntl::{OFlag, open},
     ifaddrs::getifaddrs,
-    sched::setns,
+    sched::{CloneFlags, setns},
     sys::stat::Mode,
     unistd::{ForkResult, fork},
 };
@@ -64,6 +64,8 @@ pub enum ChildProcessError {
     ChildThreadPanic(),
     #[error("Could not deserialize data: {0}")]
     Deserialize(String),
+    #[error("Child process did not respond within {0}ms")]
+    Timeout(u64),
 }
 
 fn get_ip_addresses(addr_type: Option<IpAddrType>) -> Result<HashSet<IpAddr>, errno::Errno> {
@@ -131,162 +133,185 @@ where
     }
 }
 
-fn write_child_process_data_tcp<T>(data: Result<T, ChildProcessError>, addr: SocketAddr)
-where
-    T: Serialize,
-{
-    let json_data = json_serialize_child_process_data(data);
-    match TcpStream::connect(addr) {
-        Ok(mut s) => match s.write_all(json_data.as_bytes()) {
-            Ok(_) => debug!("Wrote to TCP connection"),
-            Err(e) => error!("An error occurred writing to to TCP stream: {:?}", e),
-        },
-        Err(e) => {
-            error!("Could not write to to TCP stream: {:?}", e);
+/// How long the parent waits for a namespace child process to return its result before
+/// killing it. A refresh visits every container several times, so this bounds how long a
+/// single misbehaving child can stall the refresh loop.
+const CHILD_PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reads everything the child writes to the pipe until EOF (the child exiting), giving up
+/// once `timeout` has elapsed.
+fn read_pipe_until_eof(
+    reader: &mut PipeReader,
+    timeout: Duration,
+) -> Result<Vec<u8>, ChildProcessError> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ChildProcessError::Timeout(timeout.as_millis() as u64));
+        }
+
+        let mut poll_fd = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: poll_fd points to a single valid pollfd for the duration of the call.
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        if ready < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(ChildProcessError::Generic(e.to_string()));
+        }
+        if ready == 0 {
+            // Timed out; the deadline check at the top of the loop returns the error.
+            continue;
+        }
+
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(buf),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ChildProcessError::Generic(e.to_string())),
         }
     }
 }
 
-fn write_child_process_data_tmp<T>(data: Result<T, ChildProcessError>)
-where
-    T: Serialize,
-{
-    let path = format!("/tmp/container-dns-{}", std::process::id());
-    debug!("About to write data to {}", path);
-    let json_data = json_serialize_child_process_data(data);
-    let mut file = match File::create(path.clone()) {
-        Ok(f) => f,
-        Err(e) => {
-            error!(path = path, "Could not create file: {:?}", e);
-            return;
-        }
-    };
-
-    if let Err(e) = file.write_all(json_data.as_bytes()) {
-        error!(
-            path = path,
-            "An error was thrown while writing data into a file: {:?}", e
-        );
-    }
-    if let Err(e) = file.sync_data() {
-        error!(
-            path = path,
-            "An error was thrown while syncing data into a file: {:?}", e
-        );
-    }
-}
-
-fn write_child_process_data<T>(
-    data: Result<T, ChildProcessError>,
-    addr: SocketAddr,
-    ns_type: namespaces::Type,
-) where
-    T: Serialize,
-{
-    match ns_type {
-        namespaces::Type::Mount => write_child_process_data_tcp(data, addr),
-        _ => write_child_process_data_tmp(data),
-    }
-}
-
-fn read_child_process_data_tcp<T>(
-    listener: &mut TcpListener,
-) -> (Result<T, ChildProcessError>, bool)
-where
-    T: for<'a> Deserialize<'a>,
-{
-    let mut buf = String::new();
-    debug!("About to read from TCP connection");
-
-    if let Some(stream) = listener.incoming().next() {
-        match stream {
-            Ok(mut s) => {
-                debug!("Detected a new TCP connection");
-                match s.read_to_string(&mut buf) {
-                    Ok(_) => {
-                        return (json_deserialize_child_process_data(buf), false);
-                    }
-                    Err(e) => {
-                        error!(
-                            "An error occurred while reading data from TCP stream: {:?}",
-                            e
-                        );
-                        return (Err(ChildProcessError::Generic(e.to_string())), false);
-                    }
+/// Reaps the child, waiting at most until `deadline` for it to exit on its own before
+/// killing it. Never blocks indefinitely on a child that is stuck in user space.
+fn reap_child(child: Pid, deadline: Instant) {
+    loop {
+        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => {
+                if Instant::now() >= deadline {
+                    kill_child(child);
+                    return;
                 }
+                std::thread::sleep(Duration::from_millis(1));
             }
+            Ok(WaitStatus::Exited(..)) | Ok(WaitStatus::Signaled(..)) => {
+                debug!("Child PID {} has returned", child);
+                return;
+            }
+            Ok(_) => {}
+            Err(errno::Errno::EINTR) => {}
             Err(e) => {
-                error!("Connection failed: {:?}", e);
-                return (Err(ChildProcessError::Generic(e.to_string())), false);
+                error!("Child process {} has errored with: {:?}", child, e);
+                return;
             }
         }
     }
-
-    (Err(ChildProcessError::NoReturnThread()), false)
 }
 
-fn read_child_process_data_tmp<T>(child_pid: pid_t) -> (Result<T, ChildProcessError>, bool)
-where
-    T: for<'a> Deserialize<'a>,
-{
-    wait_for_child(child_pid);
-    let path = format!("/tmp/container-dns-{}", child_pid);
-    debug!("About to read from file {}", path);
-    let result = match fs::read_to_string(path.clone()) {
-        Ok(data) => (json_deserialize_child_process_data(data), true),
-        Err(e) => {
-            error!(
-                path = path,
-                "An error was thrown while recieving data from a child process: {:?}", e
-            );
-            (Err(ChildProcessError::Generic(e.to_string())), true)
-        }
-    };
-    if let Err(e) = fs::remove_file(path.clone()) {
+/// SIGKILLs the child and reaps it. SIGKILL cannot be blocked or handled, so a child that is
+/// deadlocked on a lock inherited from another thread at fork() time still terminates.
+fn kill_child(child: Pid) {
+    warn!("Killing unresponsive namespace child process {}", child);
+    // SAFETY: kill() has no memory-safety preconditions; child is a PID we forked and have
+    // not yet reaped, so it cannot have been recycled for another process.
+    if unsafe { libc::kill(child.as_raw(), libc::SIGKILL) } != 0 {
         error!(
-            path = path,
-            "An error was thrown while removing a temporary file: {:?}", e
+            "Could not kill child process {}: {:?}",
+            child,
+            io::Error::last_os_error()
         );
     }
-
-    result
+    loop {
+        match waitpid(child, None) {
+            Ok(WaitStatus::Exited(..)) | Ok(WaitStatus::Signaled(..)) => return,
+            Ok(_) | Err(errno::Errno::EINTR) => {}
+            Err(e) => {
+                error!("Could not reap child process {}: {:?}", child, e);
+                return;
+            }
+        }
+    }
 }
 
 fn read_child_process_data<T>(
-    listener: &mut TcpListener,
-    child_pid: pid_t,
-    ns_type: namespaces::Type,
+    mut reader: PipeReader,
+    child: Pid,
+    timeout: Duration,
 ) -> Result<T, ChildProcessError>
 where
     T: for<'a> Deserialize<'a>,
 {
-    let (result, child_reaped) = match ns_type {
-        namespaces::Type::Mount => read_child_process_data_tcp(listener),
-        _ => read_child_process_data_tmp(child_pid),
-    };
-    if !child_reaped {
-        // To avoid zombie child processes
-        wait_for_child(child_pid);
-    }
+    let read_result = read_pipe_until_eof(&mut reader, timeout);
+    drop(reader);
 
-    result
-}
-
-fn wait_for_child(child_pid: pid_t) {
-    debug!("Waiting for child process to exit {:?}", child_pid);
-    loop {
-        match waitpid(Pid::from_raw(child_pid), Some(WaitPidFlag::empty())) {
-            Ok(WaitStatus::Exited(..)) | Ok(WaitStatus::Signaled(..)) => {
-                debug!("Child PID {} has returned", child_pid);
-                break;
-            }
-            Err(e) => {
-                error!("Child process {} has errored with: {:?}", child_pid, e);
-                break;
-            }
-            _ => {}
+    match read_result {
+        Ok(data) => {
+            // EOF means the child has closed its end of the pipe, i.e. it is exiting.
+            reap_child(child, Instant::now() + Duration::from_secs(1));
+            let data = String::from_utf8(data)
+                .map_err(|e| ChildProcessError::Deserialize(e.to_string()))?;
+            json_deserialize_child_process_data(data)
+        }
+        Err(e) => {
+            error!(
+                child_pid = child.as_raw(),
+                "Did not get a response from namespace child process: {}", e
+            );
+            kill_child(child);
+            Err(e)
         }
     }
+}
+
+/// Body of the forked child. Never returns.
+///
+/// After fork() only the forking thread exists in the child, but every lock held by another
+/// thread at that instant is copied in its locked state and will never be released. The
+/// parent is a multi-threaded tokio process whose other threads log constantly (DNS queries,
+/// metric export failures), so the global tracing subscriber's stdout lock is regularly held
+/// by another thread. Logging from the child could then block forever, and the parent would
+/// wait forever for a response, silently freezing all DNS records. This function therefore:
+///
+/// - routes this thread's tracing events to a no-op dispatcher (thread-local and lock-free),
+/// - catches panics so unwinding never escapes into the parent's copied stack frames,
+/// - exits via `_exit` so no atexit handlers or stdio flushes (which take locks) run.
+///
+/// The parent additionally enforces a timeout, so any remaining lock hazard costs one
+/// lookup rather than the whole refresh loop.
+fn run_child<F, T, S>(
+    ns_path: PathBuf,
+    clone_flags: CloneFlags,
+    input: S,
+    closure: F,
+    reader: PipeReader,
+    mut writer: PipeWriter,
+) -> !
+where
+    F: FnOnce(S) -> Result<T, ChildProcessError>,
+    T: Serialize,
+{
+    let _no_logging = tracing::dispatcher::set_default(&tracing::Dispatch::none());
+    drop(reader);
+
+    let result = std::panic::catch_unwind(AssertUnwindSafe(move || {
+        let fd = open(&ns_path, OFlag::O_RDONLY | OFlag::O_CLOEXEC, Mode::empty())
+            .map_err(|e| ChildProcessError::Generic(e.to_string()))?;
+        setns(&fd, clone_flags).map_err(|e| ChildProcessError::Generic(e.to_string()))?;
+        closure(input)
+    }));
+
+    let (data, mut exit_code) = match result {
+        Ok(data) => (data, 0),
+        Err(_) => (Err(ChildProcessError::ChildThreadPanic()), 1),
+    };
+    let json_data = json_serialize_child_process_data(data);
+    if writer.write_all(json_data.as_bytes()).is_err() {
+        exit_code = 1;
+    }
+
+    // SAFETY: _exit() terminates the process immediately without running destructors,
+    // atexit handlers or stdio flushes, which is exactly what a forked child must do.
+    unsafe { libc::_exit(exit_code) }
 }
 
 fn run_in_namespace<F, T, S>(
@@ -300,70 +325,43 @@ where
     T: Send + Debug + Serialize + for<'a> Deserialize<'a> + 'static,
     S: Send + 'static,
 {
+    run_in_namespace_with_timeout(pid, ns_type, input, closure, CHILD_PROCESS_TIMEOUT)
+}
+
+fn run_in_namespace_with_timeout<F, T, S>(
+    pid: i32,
+    ns_type: namespaces::Type,
+    input: S,
+    closure: F,
+    timeout: Duration,
+) -> Result<T, ChildProcessError>
+where
+    F: FnOnce(S) -> Result<T, ChildProcessError> + Send + 'static,
+    T: Send + Debug + Serialize + for<'a> Deserialize<'a> + 'static,
+    S: Send + 'static,
+{
     let expected_pid = std::process::id();
-    let mut listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .map_err(|e| ChildProcessError::Generic(e.to_string()))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| ChildProcessError::Generic(e.to_string()))?;
-    debug!("Host firing a new TCP connection on: {:?}", addr);
+    // Prepare everything the child needs before forking so the child does as little as
+    // possible. A pipe works across every namespace type: the child inherits the file
+    // descriptor, unlike a loopback TCP socket (unreachable after entering a network
+    // namespace) or a /tmp file (a different /tmp after entering a mount namespace).
+    let ns_path = Namespaces::get_proc_path(pid, &ns_type);
+    let clone_flags = Namespaces::get_clone_flags(&ns_type);
+    let (reader, writer) = io::pipe().map_err(|e| ChildProcessError::Generic(e.to_string()))?;
 
     // Using unsafe fork() instead of a more idiomatic approach (like thread::spawn) because
     // Linux doesn't permit running setns() against a mount namespace from a multithreaded
-    // process
+    // process. See run_child() for the constraints this places on the child.
     let result = match unsafe { fork().map_err(|e| ChildProcessError::Generic(e.to_string()))? } {
         ForkResult::Parent { child } => {
+            drop(writer);
             debug!(
                 child_pid = child.as_raw(),
                 "Waiting for child process to return response"
             );
-            read_child_process_data(&mut listener, child.as_raw(), ns_type)
+            read_child_process_data(reader, child, timeout)
         }
-        ForkResult::Child => {
-            debug!(
-                current_pid = std::process::id(),
-                "Isolated child process for setns() forked"
-            );
-            // For safety we call setns is a new process to avoid the main process from
-            // getting 'poisoned'
-            let ns_path = Namespaces::get_proc_path(pid, &ns_type);
-            debug!(
-                ns_path = ns_path.to_str(),
-                "Getting file descriptor for namespace path"
-            );
-            let fd = match open(&ns_path, OFlag::O_RDONLY, Mode::empty()) {
-                Ok(fd) => fd,
-                Err(e) => {
-                    let data: Result<T, ChildProcessError> =
-                        Err(ChildProcessError::Generic(e.to_string()));
-                    write_child_process_data(data, addr, ns_type);
-                    exit(1);
-                }
-            };
-            debug!(
-                ns_path = ns_path.to_str(),
-                "Calling setns() on namespace file descriptor"
-            );
-            if let Err(e) = setns(fd, Namespaces::get_clone_flags(&ns_type)) {
-                let data: Result<T, ChildProcessError> =
-                    Err(ChildProcessError::Generic(e.to_string()));
-                write_child_process_data(data, addr, ns_type);
-                exit(1);
-            }
-
-            debug!(
-                ns_path = ns_path.to_str(),
-                "About to run code inside namespace"
-            );
-            let closure_data = closure(input);
-            trace!(
-                "Data from child process before sending to parent: {:?}",
-                closure_data
-            );
-            write_child_process_data(closure_data, addr, ns_type);
-            debug!("About to gracefully exit child process");
-            exit(0);
-        }
+        ForkResult::Child => run_child(ns_path, clone_flags, input, closure, reader, writer),
     };
 
     if expected_pid != std::process::id() {
@@ -377,6 +375,9 @@ where
 
     result
 }
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug)]
 pub struct Linux {
